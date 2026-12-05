@@ -16,6 +16,7 @@
 
 #include "args.hpp"
 #include "async_writer.hpp"
+#include "auto_state.hpp"
 #include "benchmark.hpp"
 #include "core.hpp"
 #include "file_io.hpp"
@@ -112,11 +113,12 @@ public:
         submitIfChanged();
     }
     // Writes now if the content changed, and waits until it is done.
-    void flush() {
-        if (!core_) return;
+    // False when the write failed.
+    bool flush() {
+        if (!core_) return true;
         submitIfChanged();
         writer_->waitIdle();
-        checkFailure();
+        return !checkFailure();
     }
 
 private:
@@ -134,11 +136,12 @@ private:
         lastHash_ = h;
         writer_->submit(std::vector<uint8_t>(ram.begin(), ram.end()));
     }
-    void checkFailure() {
-        if (!writer_->takeFailure()) return;
+    bool checkFailure() {
+        if (!writer_->takeFailure()) return false;
         std::fprintf(stderr, "could not save %s\n", path_.c_str());
         lastHash_ = ~hash(core_->saveRam());  // force a retry on the next trigger
         g_toasts.saveFailed(g_lang);
+        return true;
     }
     Core* core_ = nullptr;
     std::string path_;
@@ -252,11 +255,11 @@ static Str romErrorText(RomError e) {
 // The menu, savestates and the frame loop.
 static void gameLoop(const LaunchArgs& args, SDL_Window* window, bool docked, Video& video,
                      Input& input, Audio& audio, Core& core, MenuView& view) {
-    const std::string stateFile = statePath(args.states, args.rom);
-    const std::string thumbFile = stateThumbPath(args.states, args.rom);
+    const std::string saveFile = srmPath(args.saves, args.rom);
+    const std::string autoFile = autoStatePath(args.states, args.rom);
     const std::string title = args.title.empty() ? romStem(args.rom) : args.title;
     const Uint32 startedAt = SDL_GetTicks();
-    // The pause sheet's last-state card: when it was saved and its picture.
+    // The pause sheet's card of the current slot: when it was saved and its picture.
     Image stateThumb;
     int thumbVersion = 0;
     std::optional<std::time_t> stateSavedAt;
@@ -289,20 +292,28 @@ static void gameLoop(const LaunchArgs& args, SDL_Window* window, bool docked, Vi
     applyVideo(resolve(globalPrefs, gamePrefs));
     std::optional<VideoMenu> videoMenu;  // open over the paused game, from the pause menu
 
-    auto openMenu = [&] {
+    auto savedTime = [&](int slot) -> std::optional<std::time_t> {
         struct stat st{};
-        const bool hasState = stat(stateFile.c_str(), &st) == 0;
-        menu.setHasState(hasState);
-        stateSavedAt.reset();
-        if (hasState) {
-            stateSavedAt = st.st_mtime;
+        if (stat(statePath(args.states, args.rom, slot).c_str(), &st) != 0) return std::nullopt;
+        return st.st_mtime;
+    };
+    auto showSlot = [&] {
+        stateSavedAt = savedTime(menu.slot());
+        menu.setHasState(stateSavedAt.has_value());
+        stateThumb = {};
+        if (stateSavedAt) {
             try {
-                stateThumb = loadPng(thumbFile, 640);
+                stateThumb = loadPng(stateThumbPath(args.states, args.rom, menu.slot()), 640);
             } catch (const std::bad_alloc&) {
-                stateThumb = {};
             }
-            ++thumbVersion;
         }
+        ++thumbVersion;
+    };
+    for (int slot = 1; slot <= kStateSlots; ++slot)  // the last one saved
+        if (savedTime(slot) > savedTime(menu.slot())) menu.setSlot(slot);
+
+    auto openMenu = [&] {
+        showSlot();
         menu.open();
         audio.pause(true);
     };
@@ -313,6 +324,8 @@ static void gameLoop(const LaunchArgs& args, SDL_Window* window, bool docked, Vi
         g_sram.flush();  // menu exit is one of the SRAM flush triggers
     };
     auto saveState = [&] {
+        const std::string stateFile = statePath(args.states, args.rom, menu.slot());
+        const std::string thumbFile = stateThumbPath(args.states, args.rom, menu.slot());
         const auto st = core.serialize();
         if (!st.empty() && writeFileAtomic(stateFile, st)) {
             menu.setHasState(true);
@@ -342,6 +355,7 @@ static void gameLoop(const LaunchArgs& args, SDL_Window* window, bool docked, Vi
         }
     };
     auto loadState = [&] {
+        const std::string stateFile = statePath(args.states, args.rom, menu.slot());
         const auto st = readFile(stateFile);
         if (st && core.unserialize(*st)) {
             g_toasts.show(tr(g_lang, Str::StateLoaded));
@@ -351,6 +365,25 @@ static void gameLoop(const LaunchArgs& args, SDL_Window* window, bool docked, Vi
             g_toasts.show(tr(g_lang, Str::NoState));
         }
     };
+
+    // Exit keeps the place the game was at, and the next start goes back to it.
+    auto saveId = [&] { return saveFileId(saveFile, core.saveRam().size()); };
+    auto saveAuto = [&] {
+        const auto st = core.serialize();
+        if (!st.empty() && writeFileAtomic(autoFile, packAutoState(st, saveId()))) return true;
+        std::fprintf(stderr, "could not write state %s\n", autoFile.c_str());
+        return false;
+    };
+    if (const auto file = readFileWithRecovery(autoFile))
+        if (const auto st = unpackAutoState(*file, saveId())) {
+            const auto fresh = core.serialize();
+            if (core.unserialize(*st)) {
+                g_toasts.show(tr(g_lang, Str::Resumed));
+            } else {
+                std::fprintf(stderr, "could not load state %s\n", autoFile.c_str());
+                core.unserialize(fresh);
+            }
+        }
 
     // The game file is written when the video menu closes, or on the way out while it is open.
     auto saveVideoPrefs = [&] {
@@ -416,13 +449,26 @@ static void gameLoop(const LaunchArgs& args, SDL_Window* window, bool docked, Vi
             if (edges.down) menu.down();
             if (edges.confirm) act = menu.confirm();
             else if (edges.back) act = menu.back();
+            else if (edges.up || edges.down) {}  // a diagonal push only moves the cursor
+            else if (edges.left) act = menu.change(-1);
+            else if (edges.right) act = menu.change(1);
             switch (act) {
                 case MenuAction::Close: closeMenu(); break;
                 case MenuAction::SaveState: saveState(); break;
                 case MenuAction::LoadState: loadState(); break;
+                case MenuAction::ChangeSlot: showSlot(); break;
+                case MenuAction::Restart:
+                    core.reset();
+                    std::remove(autoFile.c_str());  // a later start must not undo it
+                    closeMenu();
+                    break;
                 case MenuAction::OpenVideo: videoMenu.emplace(videoSettings); break;
                 case MenuAction::Exit:
-                    g_sram.flush();
+                    if (const bool saved = g_sram.flush(); !menu.asking() && !(saveAuto() && saved)) {
+                        menu.ask();
+                        g_toasts.show(tr(g_lang, Str::SaveFailed));
+                        break;
+                    }
                     if (!scheduleReturn(args))
                         std::fprintf(stderr, "scheduleReturn failed: loader cannot chain-load\n");
                     running = false;
@@ -440,9 +486,9 @@ static void gameLoop(const LaunchArgs& args, SDL_Window* window, bool docked, Vi
             info.console = "Game Boy Advance";
             info.title = title;
             info.played = playedFor(g_lang, (SDL_GetTicks() - startedAt) / 1000);
-            if (stateSavedAt)
-                info.state = StateCard{savedAt(g_lang, localTm(*stateSavedAt), localTm(std::time(nullptr))),
-                                       &stateThumb, thumbVersion};
+            info.state = StateCard{
+                stateSavedAt ? savedAt(g_lang, localTm(*stateSavedAt), localTm(std::time(nullptr))) : "", &stateThumb,
+                thumbVersion};
             view.drawMenu(menu, info, g_lang);
         } else {
             core.runFrame();
